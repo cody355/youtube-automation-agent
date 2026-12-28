@@ -1,3 +1,5 @@
+const dns = require('node:dns/promises');
+const net = require('node:net');
 const { Logger } = require('./logger');
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -32,6 +34,50 @@ function assertSafePublicUrl(rawUrl) {
     throw new Error('Private, loopback, and local network URLs cannot be ingested');
   }
   return parsed;
+}
+
+const MAX_REDIRECTS = 5;
+
+function isPrivateAddress(address) {
+  const ip = String(address || '').toLowerCase();
+  const version = net.isIP(ip);
+  if (version === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (version === 6) {
+    const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPrivateAddress(mapped[1]);
+    // URL parsing rewrites ::ffff:127.0.0.1 as ::ffff:7f00:1, so decode the hex form too.
+    const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMapped) {
+      const hi = parseInt(hexMapped[1], 16);
+      const lo = parseInt(hexMapped[2], 16);
+      return isPrivateAddress([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'));
+    }
+    return ip === '::' || ip === '::1' || /^fe[89ab]/.test(ip) || /^f[cd]/.test(ip);
+  }
+  return true; // not an IP literal: treat as unsafe
+}
+
+// Resolves the hostname and rejects it if any address is private, loopback or link-local.
+async function assertResolvesPublic(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isPrivateAddress(host)) throw new Error('Private, loopback, and local network URLs cannot be ingested');
+    return;
+  }
+  let records;
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true });
+  } catch (_error) {
+    throw new Error(`Could not resolve host ${host}`);
+  }
+  if (!records.length || records.some(record => isPrivateAddress(record.address))) {
+    throw new Error('Private, loopback, and local network URLs cannot be ingested');
+  }
 }
 
 function decodeHtmlEntities(input = '') {
@@ -161,13 +207,25 @@ class SourceIngestService {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const response = await this.fetchImpl(url, {
-        headers: {
-          'User-Agent': 'youtube-automation-agent/source-ingest',
-          ...headers
-        },
-        signal: controller.signal
-      });
+      // Follow redirects by hand so every hop is checked against the same policy.
+      let current = url;
+      let response;
+      for (let hop = 0; ; hop += 1) {
+        const parsed = assertSafePublicUrl(current);
+        await assertResolvesPublic(parsed.hostname);
+        response = await this.fetchImpl(parsed.toString(), {
+          headers: {
+            'User-Agent': 'youtube-automation-agent/source-ingest',
+            ...headers
+          },
+          redirect: 'manual',
+          signal: controller.signal
+        });
+        const location = response.status >= 300 && response.status < 400 ? response.headers?.get?.('location') : null;
+        if (!location) break;
+        if (hop >= MAX_REDIRECTS) throw new Error(`Too many redirects while fetching ${url}`);
+        current = new URL(location, parsed).toString();
+      }
       if (!response.ok) {
         throw new Error(`Request to ${url} failed with HTTP ${response.status}`);
       }

@@ -2,8 +2,19 @@ const { google } = require('googleapis');
 const fs = require('fs');
 const path = require('path');
 const chalk = require('chalk');
+const crypto = require('crypto');
 const http = require('http');
 const { URL } = require('url');
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+}
+
+function stateMatches(actual, expected) {
+  const a = Buffer.from(String(actual || ''), 'utf8');
+  const b = Buffer.from(String(expected || ''), 'utf8');
+  return a.length === b.length && b.length > 0 && crypto.timingSafeEqual(a, b);
+}
 
 class ModernAuth {
   constructor() {
@@ -48,11 +59,13 @@ class ModernAuth {
       // Start a temporary local server at the exact redirect URI used in the OAuth request.
       await this.startTempServer(redirect, oauth2Client);
       
-      // Generate auth URL
+      // Generate auth URL with a one-time state value the callback must echo back.
+      this.expectedState = crypto.randomBytes(24).toString('base64url');
       const authUrl = oauth2Client.generateAuthUrl({
         access_type: 'offline',
         scope: scopes,
-        prompt: 'consent'
+        prompt: 'consent',
+        state: this.expectedState
       });
 
       console.log(chalk.cyan('🔗 Please visit this URL to authorize:'));
@@ -116,12 +129,21 @@ class ModernAuth {
       if (url.pathname === redirect.pathname) {
         const code = url.searchParams.get('code');
         const error = url.searchParams.get('error');
-        
+
+        // Reject callbacks that did not come from this sign-in attempt. Do not
+        // reject the pending flow: a forged request must not cancel a real one.
+        if (!stateMatches(url.searchParams.get('state'), this.expectedState)) {
+          res.writeHead(400, { 'Content-Type': 'text/html' });
+          res.end('<h1>❌ Invalid sign-in response</h1><p>Start the sign-in again from the terminal.</p>');
+          return;
+        }
+        this.expectedState = null;
+
         if (error) {
           res.writeHead(400, { 'Content-Type': 'text/html' });
           res.end(`
             <h1>❌ Authorization Error</h1>
-            <p>${error}</p>
+            <p>${escapeHtml(error)}</p>
             <p>You can close this window.</p>
           `);
           this.rejectAuth(new Error(`Authorization error: ${error}`));
@@ -157,7 +179,7 @@ class ModernAuth {
             res.writeHead(500, { 'Content-Type': 'text/html' });
             res.end(`
               <h1>❌ Token Exchange Failed</h1>
-              <p>${tokenError.message}</p>
+              <p>${escapeHtml(tokenError.message)}</p>
             `);
             this.rejectAuth(tokenError);
           }

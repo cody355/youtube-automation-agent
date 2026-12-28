@@ -477,8 +477,10 @@ class YouTubeAutomationAgent {
         return next();
       }
 
-      const listenHost = this.listenHost || process.env.HOST || '127.0.0.1';
+      // A same-host reverse proxy or tunnel connects over loopback, so any
+      // forwarding header means the real caller is not necessarily local.
       const remoteAddr = req.socket?.remoteAddress || req.ip || '';
+      const listenHost = this.listenHost || process.env.HOST || '127.0.0.1';
       // A proxy on the same host makes remote traffic look loopback, so forwarded requests are never trusted without a key.
       const proxied = Boolean(req.get('x-forwarded-for') || req.get('forwarded') || req.get('x-real-ip'));
       const trusted = !proxied && (isLoopbackHost(listenHost) || isLoopbackAddress(remoteAddr));
@@ -698,7 +700,6 @@ class YouTubeAutomationAgent {
       return this.selectWorkspace(requested, res, next);
     };
   }
-
   selectWorkspace(requested, res, next) {
     if (!this.workspaces) {
       if (requested && String(requested).trim() !== 'default') {
