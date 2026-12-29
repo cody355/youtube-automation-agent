@@ -479,10 +479,13 @@ class YouTubeAutomationAgent {
 
       const listenHost = this.listenHost || process.env.HOST || '127.0.0.1';
       const remoteAddr = req.socket?.remoteAddress || req.ip || '';
-      if (!isLoopbackHost(listenHost) && !isLoopbackAddress(remoteAddr) && process.env.ALLOW_UNAUTHENTICATED_NETWORK !== '1') {
+      // A proxy on the same host makes remote traffic look loopback, so forwarded requests are never trusted without a key.
+      const proxied = Boolean(req.get('x-forwarded-for') || req.get('forwarded') || req.get('x-real-ip'));
+      const trusted = !proxied && (isLoopbackHost(listenHost) || isLoopbackAddress(remoteAddr));
+      if (!trusted && process.env.ALLOW_UNAUTHENTICATED_NETWORK !== '1') {
         return res.status(401).json({
           success: false,
-          error: 'API_KEY is required for non-loopback mutating requests. Set API_KEY in .env and configure it in Channel setup.'
+          error: 'API_KEY is required for non-loopback or proxied requests. Set API_KEY in .env and configure it in Channel setup.'
         });
       }
 
@@ -685,21 +688,30 @@ class YouTubeAutomationAgent {
     };
   }
   resolveWorkspaceMiddleware() {
+    const guard = this.requireAPIKey();
     return (req, res, next) => {
       const requested = req.get('x-workspace-id') || req.query.workspace || null;
-      if (!this.workspaces) {
-        if (requested && String(requested).trim() !== 'default') {
-          return res.status(404).json({ success: false, error: `Channel workspace "${requested}" was not found`, code: 'WORKSPACE_NOT_FOUND' });
-        }
-        return next();
+      // Selecting a non-default channel is authority over that channel, so it needs the same key check as mutations.
+      if (requested && String(requested).trim() !== 'default') {
+        return guard(req, res, () => this.selectWorkspace(requested, res, next));
       }
-      try {
-        const ctx = this.workspaces.requireContext(requested);
-        return this.workspaceStorage.run(ctx, () => next());
-      } catch (error) {
-        return res.status(error.status || 404).json({ success: false, error: error.message, code: error.code });
-      }
+      return this.selectWorkspace(requested, res, next);
     };
+  }
+
+  selectWorkspace(requested, res, next) {
+    if (!this.workspaces) {
+      if (requested && String(requested).trim() !== 'default') {
+        return res.status(404).json({ success: false, error: `Channel workspace "${requested}" was not found`, code: 'WORKSPACE_NOT_FOUND' });
+      }
+      return next();
+    }
+    try {
+      const ctx = this.workspaces.requireContext(requested);
+      return this.workspaceStorage.run(ctx, () => next());
+    } catch (error) {
+      return res.status(error.status || 404).json({ success: false, error: error.message, code: error.code });
+    }
   }
 
   setupAPI() {

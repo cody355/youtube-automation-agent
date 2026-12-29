@@ -5,7 +5,7 @@ const express = require('express');
 function createWorkspacesRouter(agent, protect) {
   const router = express.Router();
 
-  router.get('/', async (_req, res) => {
+  router.get('/', protect, async (_req, res) => {
     try {
       if (!agent.workspaces) {
         return res.json({
@@ -25,7 +25,7 @@ function createWorkspacesRouter(agent, protect) {
     }
   });
 
-  router.get('/portfolio', async (_req, res) => {
+  router.get('/portfolio', protect, async (_req, res) => {
     try {
       if (!agent.workspaces) {
         return res.status(503).json({ success: false, error: 'Multi-channel workspace manager is not initialized' });
